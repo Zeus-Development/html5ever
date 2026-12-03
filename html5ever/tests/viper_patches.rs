@@ -2,7 +2,7 @@
 // PATCHES.md lists them.
 // VIPER-PATCH(select-fragment-input): its tests are the two after the
 // svg-script-pause ones.
-// VIPER-PATCH(tag-positions): its tests are the last six, with the sink's
+// VIPER-PATCH(tag-positions): its tests are the last seven, with the sink's
 // optional positions handle.
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode};
@@ -373,6 +373,33 @@ fn a_newline_after_an_equals_sign_ends_a_line() {
             Some("div 2:8 [a@1 b@2]"),
             "{newline:?}"
         );
+    }
+}
+
+/// A newline right after a character reference ends one line: the
+/// reference's reader discards the character after its name and reads it
+/// again, in text and in an attribute value alike.
+#[test]
+fn a_newline_after_a_character_reference_ends_one_line() {
+    for newline in ["\n", "\r\n", "\r"] {
+        for text in ["Q&A", "x&zzq", "&#65", "&#x", "&"] {
+            let html = format!("<p>{text}{newline}</p><script>a()</script>");
+            let log = positions(&html);
+            let script = log.iter().find(|entry| entry.starts_with("script "));
+            assert_eq!(
+                script.map(String::as_str),
+                Some("script 2:12 []"),
+                "{html:?}"
+            );
+            let html = format!("<p title=\"{text}{newline}\">x</p><script>a()</script>");
+            let log = positions(&html);
+            let script = log.iter().find(|entry| entry.starts_with("script "));
+            assert_eq!(
+                script.map(String::as_str),
+                Some("script 2:15 []"),
+                "{html:?}"
+            );
+        }
     }
 }
 

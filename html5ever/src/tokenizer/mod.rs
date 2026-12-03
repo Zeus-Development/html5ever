@@ -196,7 +196,7 @@ pub struct Tokenizer<Sink> {
     current_column: Cell<u64>,
     current_attr_line: Cell<u64>,
     current_attr_lines: RefCell<Vec<u64>>,
-    // The line a CR that `discard_char` discarded started (0: none), so that
+    // The line a CR that `discard_whitespace` discarded started (0: none), so that
     // an LF right after it, still at that line's column 0, ends no other.
     discarded_cr: Cell<u64>,
 }
@@ -674,22 +674,38 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
         if self.reconsume.get() {
             self.reconsume.set(false);
         } else if let Some(c) = input.next() {
-            // VIPER-PATCH(tag-positions): a discarded CR or LF ends a line (upstream
-            // counts none), but the LF of a CR LF whose CR was discarded too;
-            // any other character moves the column.
-            let cr_line = self.discarded_cr.replace(0);
-            let after_cr = cr_line == self.current_line.get() && self.current_column.get() == 0;
-            match c {
-                '\n' if after_cr => {},
-                '\r' | '\n' => {
-                    self.current_line.set(self.current_line.get() + 1);
-                    self.current_column.set(0);
-                    if c == '\r' {
-                        self.discarded_cr.set(self.current_line.get());
-                    }
-                },
-                c => self.advance_column(c),
+            // VIPER-PATCH(tag-positions): a discarded character moves the column, but
+            // a line feed: a character reference reads what it discards again.
+            if c != '\n' {
+                self.advance_column(c);
             }
+        }
+    }
+
+    // VIPER-PATCH(tag-positions): `discard_char` for whitespace the tokenizer
+    // ignores (before an attribute value), which it never reads again: a CR or
+    // LF ends a line (upstream counts none), but the LF of a CR LF whose CR it
+    // discarded just before, at that line's column 0.
+    fn discard_whitespace(&self, input: &BufferQueue) {
+        if self.reconsume.get() {
+            self.reconsume.set(false);
+            return;
+        }
+        let Some(c) = input.next() else {
+            return;
+        };
+        let cr_line = self.discarded_cr.replace(0);
+        let after_cr = cr_line == self.current_line.get() && self.current_column.get() == 0;
+        match c {
+            '\n' if after_cr => {},
+            '\r' | '\n' => {
+                self.current_line.set(self.current_line.get() + 1);
+                self.current_column.set(0);
+                if c == '\r' {
+                    self.discarded_cr.set(self.current_line.get());
+                }
+            },
+            c => self.advance_column(c),
         }
     }
 
@@ -1744,7 +1760,8 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                     // ↪ U+0020 SPACE
                     '\t' | '\n' | '\r' | '\x0C' | ' ' => {
                         // Ignore the character.
-                        go!(self: discard_char input)
+                        // VIPER-PATCH(tag-positions): a newline ends a line.
+                        self.discard_whitespace(input);
                     },
                     // ↪ U+0022 QUOTATION MARK (")
                     '"' => {
