@@ -2,7 +2,7 @@
 // PATCHES.md lists them.
 // VIPER-PATCH(select-fragment-input): its tests are the two after the
 // svg-script-pause ones.
-// VIPER-PATCH(tag-positions): its tests are the last five, with the sink's
+// VIPER-PATCH(tag-positions): its tests are the last six, with the sink's
 // optional positions handle.
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode};
@@ -352,6 +352,27 @@ fn each_attribute_keeps_its_line() {
         log.last().map(String::as_str),
         Some("div 3:15 [id@1 onclick@2 title@3]")
     );
+}
+
+/// A newline right after an attribute's `=` ends a line, as one anywhere
+/// else does: an LF, a CR LF (one line) and a lone CR. The attribute keeps
+/// the line its name starts on; the next one is on the next line.
+#[test]
+fn a_newline_after_an_equals_sign_ends_a_line() {
+    for newline in ["\n", "\r\n", "\r"] {
+        let log = positions(&format!("<script type={newline}\"t\">a()</script>"));
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some("script 2:4 [type@1]"),
+            "{newline:?}"
+        );
+        let log = positions(&format!("<div a={newline}\"1\" b=2>"));
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some("div 2:8 [a@1 b@2]"),
+            "{newline:?}"
+        );
+    }
 }
 
 /// An element the tree builder makes for another token takes the position
