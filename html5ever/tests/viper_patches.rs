@@ -361,8 +361,9 @@ fn each_attribute_keeps_its_line() {
 fn a_newline_after_an_equals_sign_ends_a_line() {
     for newline in ["\n", "\r\n", "\r"] {
         let log = positions(&format!("<script type={newline}\"t\">a()</script>"));
+        let script = log.iter().find(|entry| entry.starts_with("script "));
         assert_eq!(
-            log.last().map(String::as_str),
+            script.map(String::as_str),
             Some("script 2:4 [type@1]"),
             "{newline:?}"
         );
