@@ -196,9 +196,9 @@ pub struct Tokenizer<Sink> {
     current_column: Cell<u64>,
     current_attr_line: Cell<u64>,
     current_attr_lines: RefCell<Vec<u64>>,
-    // Whether the last character consumed was a CR that `discard_char`
-    // discarded, so that the LF after it ends no other line.
-    discarded_cr: Cell<bool>,
+    // The line a CR that `discard_char` discarded started (0: none), so that
+    // an LF right after it, still at that line's column 0, ends no other.
+    discarded_cr: Cell<u64>,
 }
 
 impl<Sink: TokenSink> Tokenizer<Sink> {
@@ -238,7 +238,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
             current_column: Cell::new(0),
             current_attr_line: Cell::new(1),
             current_attr_lines: RefCell::new(vec![]),
-            discarded_cr: Cell::new(false),
+            discarded_cr: Cell::new(0),
         }
     }
 
@@ -677,12 +677,16 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
             // VIPER-PATCH(tag-positions): a discarded CR or LF ends a line (upstream
             // counts none), but the LF of a CR LF whose CR was discarded too;
             // any other character moves the column.
-            let after_cr = self.discarded_cr.replace(c == '\r');
+            let cr_line = self.discarded_cr.replace(0);
+            let after_cr = cr_line == self.current_line.get() && self.current_column.get() == 0;
             match c {
                 '\n' if after_cr => {},
                 '\r' | '\n' => {
                     self.current_line.set(self.current_line.get() + 1);
                     self.current_column.set(0);
+                    if c == '\r' {
+                        self.discarded_cr.set(self.current_line.get());
+                    }
                 },
                 c => self.advance_column(c),
             }
@@ -691,7 +695,6 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
 
     // VIPER-PATCH(tag-positions): the column after `c`, consumed.
     fn advance_column(&self, c: char) {
-        self.discarded_cr.set(false);
         match c {
             '\n' => self.current_column.set(0),
             c => self
@@ -702,7 +705,6 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
 
     // VIPER-PATCH(tag-positions): the column after the run of characters `run`.
     fn advance_column_over(&self, run: &str) {
-        self.discarded_cr.set(false);
         match run.rfind('\n') {
             Some(at) => self
                 .current_column
