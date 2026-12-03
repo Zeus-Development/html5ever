@@ -196,9 +196,11 @@ pub struct Tokenizer<Sink> {
     current_column: Cell<u64>,
     current_attr_line: Cell<u64>,
     current_attr_lines: RefCell<Vec<u64>>,
-    // The line a CR that `discard_whitespace` discarded started (0: none), so that
-    // an LF right after it, still at that line's column 0, ends no other.
-    discarded_cr: Cell<u64>,
+    // How many lone CRs (not followed by an LF) the tokenizer read: each
+    // counts in `current_line`, as upstream counts it, but a browser places
+    // what follows on the same line (a CR is one column there; only an LF
+    // ends a line).
+    lone_crs: Cell<u64>,
 }
 
 impl<Sink: TokenSink> Tokenizer<Sink> {
@@ -238,7 +240,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
             current_column: Cell::new(0),
             current_attr_line: Cell::new(1),
             current_attr_lines: RefCell::new(vec![]),
-            discarded_cr: Cell::new(0),
+            lone_crs: Cell::new(0),
         }
     }
 
@@ -268,7 +270,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
     fn process_token(&self, token: Token) -> TokenSinkResult<Sink::Handle> {
         // VIPER-PATCH(tag-positions): the sink reads where the token ends.
         if let Some(positions) = &self.opts.positions {
-            positions.set_current(self.current_line.get(), self.current_column.get());
+            positions.set_current(self.position_line(), self.current_column.get());
         }
         if self.opts.profile {
             let (ret, dt) = time!(self.sink.process_token(token, self.current_line.get()));
@@ -293,11 +295,17 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
         if self.ignore_lf.get() {
             self.ignore_lf.set(false);
             if c == '\n' {
+                // VIPER-PATCH(tag-positions): the LF of a CR LF ends the line.
+                self.current_column.set(0);
                 c = input.next()?;
+            } else {
+                self.lone_crs.set(self.lone_crs.get() + 1); // VIPER-PATCH(tag-positions)
             }
         }
 
-        if c == '\r' {
+        // VIPER-PATCH(tag-positions): a CR is one column, until an LF follows it.
+        let cr = c == '\r';
+        if cr {
             self.ignore_lf.set(true);
             c = '\n';
         }
@@ -306,7 +314,11 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
             self.current_line.set(self.current_line.get() + 1);
         }
         // VIPER-PATCH(tag-positions): a newline starts the column again.
-        self.advance_column(c);
+        if cr {
+            self.current_column.set(self.current_column.get() + 1);
+        } else {
+            self.advance_column(c);
+        }
 
         if self.opts.exact_errors
             && match c as u32 {
@@ -371,8 +383,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
         if self.ignore_lf.get() {
             self.ignore_lf.set(false);
             if self.peek(input) == Some('\n') {
-                // VIPER-PATCH(tag-positions): the LF of a CR LF, its CR already counted.
+                // VIPER-PATCH(tag-positions): the LF of a CR LF ends the line, its CR
+                // already counted.
                 input.next();
+                self.current_column.set(0);
+            } else {
+                self.lone_crs.set(self.lone_crs.get() + 1); // VIPER-PATCH(tag-positions)
             }
         }
 
@@ -583,7 +599,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
 
     fn create_attribute(&self, c: char) {
         self.finish_attribute();
-        self.current_attr_line.set(self.current_line.get()); // VIPER-PATCH(tag-positions)
+        self.current_attr_line.set(self.position_line()); // VIPER-PATCH(tag-positions)
 
         self.current_attr_name.borrow_mut().push_char(c);
     }
@@ -683,30 +699,27 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
     }
 
     // VIPER-PATCH(tag-positions): `discard_char` for whitespace the tokenizer
-    // ignores (before an attribute value), which it never reads again: a CR or
-    // LF ends a line (upstream counts none), but the LF of a CR LF whose CR it
-    // discarded just before, at that line's column 0.
+    // ignores (before an attribute value), which it never reads again: an LF
+    // ends a line (upstream counts none); a CR is one column, as elsewhere.
     fn discard_whitespace(&self, input: &BufferQueue) {
         if self.reconsume.get() {
             self.reconsume.set(false);
             return;
         }
-        let Some(c) = input.next() else {
-            return;
-        };
-        let cr_line = self.discarded_cr.replace(0);
-        let after_cr = cr_line == self.current_line.get() && self.current_column.get() == 0;
-        match c {
-            '\n' if after_cr => {},
-            '\r' | '\n' => {
+        match input.next() {
+            Some('\n') => {
                 self.current_line.set(self.current_line.get() + 1);
                 self.current_column.set(0);
-                if c == '\r' {
-                    self.discarded_cr.set(self.current_line.get());
-                }
             },
-            c => self.advance_column(c),
+            Some(c) => self.advance_column(c),
+            None => {},
         }
+    }
+
+    // VIPER-PATCH(tag-positions): the line a browser gives the current place:
+    // upstream's line, less the lone CRs it counted.
+    fn position_line(&self) -> u64 {
+        self.current_line.get() - self.lone_crs.get()
     }
 
     // VIPER-PATCH(tag-positions): the column after `c`, consumed.

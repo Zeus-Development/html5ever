@@ -314,11 +314,13 @@ fn positions(html: &str) -> Vec<String> {
 }
 
 /// A start tag's element is made just after its `>`: an inline script's
-/// text starts there. A CR LF and a lone CR each end one line.
+/// text starts there. A CR LF ends one line; a lone CR is one column, as
+/// Chrome 158 places what follows it (only an LF ends a line there).
 #[test]
 fn an_element_is_made_just_after_its_start_tag() {
-    let log =
-        positions("<!DOCTYPE html>\n<p>text</p><script>a()</script>\r\n<script>\rb()</script>");
+    let log = positions(
+        "<!DOCTYPE html>\n<p>text</p><script>a()</script>\r\n<script>\rb()</script>\r<script>c()</script>",
+    );
     assert_eq!(
         log,
         [
@@ -328,6 +330,7 @@ fn an_element_is_made_just_after_its_start_tag() {
             "p 2:3 []",
             "script 2:19 []",
             "script 3:8 []",
+            "script 3:30 []",
         ]
     );
 }
@@ -354,51 +357,47 @@ fn each_attribute_keeps_its_line() {
     );
 }
 
-/// A newline right after an attribute's `=` ends a line, as one anywhere
-/// else does: an LF, a CR LF (one line) and a lone CR. The attribute keeps
-/// the line its name starts on; the next one is on the next line.
+/// A newline right after an attribute's `=` is counted once, as anywhere
+/// else: an LF or a CR LF ends a line, and a lone CR is one column. The
+/// attribute keeps the line its name starts on.
 #[test]
-fn a_newline_after_an_equals_sign_ends_a_line() {
-    for newline in ["\n", "\r\n", "\r"] {
+fn a_newline_after_an_equals_sign_is_counted_once() {
+    let cases = [
+        ("\n", "script 2:4 [type@1]", "div 2:8 [a@1 b@2]"),
+        ("\r\n", "script 2:4 [type@1]", "div 2:8 [a@1 b@2]"),
+        ("\r", "script 1:18 [type@1]", "div 1:16 [a@1 b@1]"),
+    ];
+    for (newline, script, div) in cases {
         let log = positions(&format!("<script type={newline}\"t\">a()</script>"));
-        let script = log.iter().find(|entry| entry.starts_with("script "));
-        assert_eq!(
-            script.map(String::as_str),
-            Some("script 2:4 [type@1]"),
-            "{newline:?}"
-        );
+        let found = log.iter().find(|entry| entry.starts_with("script "));
+        assert_eq!(found.map(String::as_str), Some(script), "{newline:?}");
         let log = positions(&format!("<div a={newline}\"1\" b=2>"));
-        assert_eq!(
-            log.last().map(String::as_str),
-            Some("div 2:8 [a@1 b@2]"),
-            "{newline:?}"
-        );
+        assert_eq!(log.last().map(String::as_str), Some(div), "{newline:?}");
     }
 }
 
-/// A newline right after a character reference ends one line: the
+/// A newline right after a character reference is counted once: the
 /// reference's reader discards the character after its name and reads it
-/// again, in text and in an attribute value alike.
+/// again, in text and in an attribute value alike. An LF or a CR LF ends a
+/// line; a lone CR is one column.
 #[test]
-fn a_newline_after_a_character_reference_ends_one_line() {
+fn a_newline_after_a_character_reference_is_counted_once() {
     for newline in ["\n", "\r\n", "\r"] {
         for text in ["Q&A", "x&zzq", "&#65", "&#x", "&"] {
+            let (line, in_text, in_value) = match newline {
+                "\r" => (1, 16 + text.len(), 26 + text.len()),
+                _ => (2, 12, 15),
+            };
             let html = format!("<p>{text}{newline}</p><script>a()</script>");
             let log = positions(&html);
             let script = log.iter().find(|entry| entry.starts_with("script "));
-            assert_eq!(
-                script.map(String::as_str),
-                Some("script 2:12 []"),
-                "{html:?}"
-            );
+            let want = format!("script {line}:{in_text} []");
+            assert_eq!(script, Some(&want), "{html:?}");
             let html = format!("<p title=\"{text}{newline}\">x</p><script>a()</script>");
             let log = positions(&html);
             let script = log.iter().find(|entry| entry.starts_with("script "));
-            assert_eq!(
-                script.map(String::as_str),
-                Some("script 2:15 []"),
-                "{html:?}"
-            );
+            let want = format!("script {line}:{in_value} []");
+            assert_eq!(script, Some(&want), "{html:?}");
         }
     }
 }
