@@ -31,6 +31,7 @@ use std::cell::{Cell, RefCell, RefMut};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::mem;
+use std::sync::Arc; // VIPER-PATCH(tag-positions)
 
 pub use crate::buffer_queue::{BufferQueue, FromSet, NotFromSet, SetResult};
 use crate::macros::{time, unwrap_or_return};
@@ -39,6 +40,8 @@ use crate::{Attribute, LocalName, QualName, SmallCharSet};
 
 mod char_ref;
 mod interface;
+// VIPER-PATCH(tag-positions): the position handle a tree sink shares.
+pub mod positions;
 pub mod states;
 
 /// The result of invoking the tokenizer once.
@@ -93,6 +96,10 @@ pub struct TokenizerOpts {
     /// FIXME: Can't use Tendril because we want TokenizerOpts
     /// to be Send.
     pub last_start_tag_name: Option<String>,
+
+    // VIPER-PATCH(tag-positions): where the tokenizer is, kept up to date for a
+    // tree sink that shares the handle (module `positions`). Default: None.
+    pub positions: Option<Arc<positions::Positions>>,
 }
 
 impl Default for TokenizerOpts {
@@ -103,6 +110,7 @@ impl Default for TokenizerOpts {
             profile: false,
             initial_state: None,
             last_start_tag_name: None,
+            positions: None, // VIPER-PATCH(tag-positions)
         }
     }
 }
@@ -181,6 +189,13 @@ pub struct Tokenizer<Sink> {
 
     /// Track current line
     current_line: Cell<u64>,
+
+    // VIPER-PATCH(tag-positions): the column on the current line, from 0, in UTF-16
+    // code units; the line of the attribute being read; and the lines of the
+    // current tag's attributes kept so far, while a positions handle is set.
+    current_column: Cell<u64>,
+    current_attr_line: Cell<u64>,
+    current_attr_lines: RefCell<Vec<u64>>,
 }
 
 impl<Sink: TokenSink> Tokenizer<Sink> {
@@ -216,6 +231,10 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
             state_profile: RefCell::new(BTreeMap::new()),
             time_in_sink: Cell::new(0),
             current_line: Cell::new(1),
+            // VIPER-PATCH(tag-positions)
+            current_column: Cell::new(0),
+            current_attr_line: Cell::new(1),
+            current_attr_lines: RefCell::new(vec![]),
         }
     }
 
@@ -243,6 +262,10 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
     }
 
     fn process_token(&self, token: Token) -> TokenSinkResult<Sink::Handle> {
+        // VIPER-PATCH(tag-positions): the sink reads where the token ends.
+        if let Some(positions) = &self.opts.positions {
+            positions.set_current(self.current_line.get(), self.current_column.get());
+        }
         if self.opts.profile {
             let (ret, dt) = time!(self.sink.process_token(token, self.current_line.get()));
             self.time_in_sink.set(self.time_in_sink.get() + dt);
@@ -278,6 +301,8 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
         if c == '\n' {
             self.current_line.set(self.current_line.get() + 1);
         }
+        // VIPER-PATCH(tag-positions): a newline starts the column again.
+        self.advance_column(c);
 
         if self.opts.exact_errors
             && match c as u32 {
@@ -321,6 +346,11 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
         trace!("got characters {d:?}");
         match d {
             Some(FromSet(c)) => self.get_preprocessed_char(c, input).map(FromSet),
+            // VIPER-PATCH(tag-positions): a run of characters moves the column too.
+            Some(NotFromSet(ref run)) => {
+                self.advance_column_over(run);
+                d
+            },
 
             // NB: We don't set self.current_char for a run of characters not
             // in the set.  It shouldn't matter for the codepaths that use
@@ -350,7 +380,14 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                 }
                 None
             },
-            Some(matched) => Some(matched),
+            Some(matched) => {
+                // VIPER-PATCH(tag-positions): a match consumed the pattern, ASCII.
+                if matched {
+                    self.current_column
+                        .set(self.current_column.get() + pat.len() as u64);
+                }
+                Some(matched)
+            },
         }
     }
 
@@ -450,6 +487,13 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
         match self.current_tag_kind.get() {
             StartTag => {
                 *self.last_start_tag_name.borrow_mut() = Some(name.clone());
+                // VIPER-PATCH(tag-positions): the start tag and its attributes' lines.
+                if let Some(positions) = &self.opts.positions {
+                    let lines = mem::take(&mut *self.current_attr_lines.borrow_mut());
+                    let attrs = self.current_tag_attrs.borrow();
+                    let names = attrs.iter().map(|attr| attr.name.local.clone());
+                    positions.set_start_tag(&name, names.zip(lines).collect());
+                }
             },
             EndTag => {
                 if !self.current_tag_attrs.borrow().is_empty() {
@@ -509,6 +553,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
     }
 
     fn discard_tag(&self) {
+        self.current_attr_lines.borrow_mut().clear(); // VIPER-PATCH(tag-positions)
         self.current_tag_name.borrow_mut().clear();
         self.current_tag_self_closing.set(false);
         self.current_tag_had_duplicate_attributes.set(false);
@@ -533,6 +578,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
 
     fn create_attribute(&self, c: char) {
         self.finish_attribute();
+        self.current_attr_line.set(self.current_line.get()); // VIPER-PATCH(tag-positions)
 
         self.current_attr_name.borrow_mut().push_char(c);
     }
@@ -557,6 +603,11 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
             self.current_tag_had_duplicate_attributes.set(true);
             self.current_attr_value.borrow_mut().clear();
         } else {
+            // VIPER-PATCH(tag-positions): the kept attribute's line.
+            if self.opts.positions.is_some() {
+                let line = self.current_attr_line.get();
+                self.current_attr_lines.borrow_mut().push(line);
+            }
             self.current_tag_attrs.borrow_mut().push(Attribute {
                 // The tree builder will adjust the namespace if necessary.
                 // This only happens in foreign elements.
@@ -617,9 +668,44 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
         // discard a single raw input character, not a normalized newline.
         if self.reconsume.get() {
             self.reconsume.set(false);
-        } else {
-            input.next();
+        } else if let Some(c) = input.next() {
+            // VIPER-PATCH(tag-positions): a discarded character moves the column, but
+            // the line feed of a CR LF, already counted at its CR.
+            if c != '\n' {
+                self.advance_column(c);
+            }
         }
+    }
+
+    // VIPER-PATCH(tag-positions): the column after `c`, consumed.
+    fn advance_column(&self, c: char) {
+        match c {
+            '\n' => self.current_column.set(0),
+            c => self
+                .current_column
+                .set(self.current_column.get() + c.len_utf16() as u64),
+        }
+    }
+
+    // VIPER-PATCH(tag-positions): the column after the run of characters `run`.
+    fn advance_column_over(&self, run: &str) {
+        match run.rfind('\n') {
+            Some(at) => self
+                .current_column
+                .set(positions::utf16_len(&run[at + 1..])),
+            None => self
+                .current_column
+                .set(self.current_column.get() + positions::utf16_len(run)),
+        }
+    }
+
+    // VIPER-PATCH(tag-positions): `text`, consumed on the current line, goes back
+    // to the input (a character reference that matched nothing).
+    fn unconsume(&self, input: &BufferQueue, text: StrTendril) {
+        let back = positions::utf16_len(&text);
+        self.current_column
+            .set(self.current_column.get().saturating_sub(back));
+        input.push_front(text);
     }
 
     fn emit_error(&self, error: Cow<'static, str>) {
@@ -2955,6 +3041,11 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
         };
 
         self.current_line.set(self.current_line.get() + n_newlines);
+        // VIPER-PATCH(tag-positions): the run moves the column; a character from
+        // the set moved it already.
+        if let SetResult::NotFromSet(ref run) = set_result {
+            self.advance_column_over(run);
+        }
 
         Some(set_result)
     }
@@ -3248,6 +3339,7 @@ mod test {
             profile: false,
             initial_state: None,
             last_start_tag_name: None,
+            positions: None, // VIPER-PATCH(tag-positions)
         };
         let vector = vec![
             StrTendril::from("<a>\n"),
@@ -3273,6 +3365,7 @@ mod test {
             profile: false,
             initial_state: None,
             last_start_tag_name: None,
+            positions: None, // VIPER-PATCH(tag-positions)
         };
         let vector = vec![
             StrTendril::from("<a>\r\n"),

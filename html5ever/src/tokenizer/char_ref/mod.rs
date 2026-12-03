@@ -212,7 +212,7 @@ impl CharRefTokenizer {
             unconsume.push_char(c)
         }
 
-        input.push_front(unconsume);
+        tokenizer.unconsume(input, unconsume); // VIPER-PATCH(tag-positions)
         tokenizer.emit_error(Borrowed("Numeric character reference without digits"));
         Status::Done(CharRef::EMPTY)
     }
@@ -291,8 +291,13 @@ impl CharRefTokenizer {
         tokenizer.emit_error(msg);
     }
 
-    fn unconsume_name(&mut self, input: &BufferQueue) {
-        input.push_front(self.name_buf_opt.take().unwrap());
+    // VIPER-PATCH(tag-positions): through the tokenizer, which moves its column back.
+    fn unconsume_name<Sink: TokenSink>(
+        &mut self,
+        tokenizer: &Tokenizer<Sink>,
+        input: &BufferQueue,
+    ) {
+        tokenizer.unconsume(input, self.name_buf_opt.take().unwrap());
     }
 
     fn finish_named<Sink: TokenSink>(
@@ -316,7 +321,7 @@ impl CharRefTokenizer {
 
                     _ => (),
                 }
-                self.unconsume_name(input);
+                self.unconsume_name(tokenizer, input); // VIPER-PATCH(tag-positions)
                 Status::Done(CharRef::EMPTY)
             },
 
@@ -364,10 +369,11 @@ impl CharRefTokenizer {
                 };
 
                 if unconsume_all {
-                    self.unconsume_name(input);
+                    self.unconsume_name(tokenizer, input); // VIPER-PATCH(tag-positions)
                     Status::Done(CharRef::EMPTY)
                 } else {
-                    input.push_front(StrTendril::from_slice(&self.name_buf()[name_len..]));
+                    let rest = StrTendril::from_slice(&self.name_buf()[name_len..]);
+                    tokenizer.unconsume(input, rest); // VIPER-PATCH(tag-positions)
                     tokenizer.ignore_lf.set(false);
                     Status::Done(CharRef {
                         chars: [from_u32(c1).unwrap(), from_u32(c2).unwrap()],
@@ -395,7 +401,7 @@ impl CharRefTokenizer {
             ';' => self.emit_name_error(tokenizer),
             _ => (),
         }
-        self.unconsume_name(input);
+        self.unconsume_name(tokenizer, input); // VIPER-PATCH(tag-positions)
         Status::Done(CharRef::EMPTY)
     }
 
@@ -414,11 +420,11 @@ impl CharRefTokenizer {
                 },
                 State::Named => self.finish_named(tokenizer, input, None),
                 State::BogusName => {
-                    self.unconsume_name(input);
+                    self.unconsume_name(tokenizer, input); // VIPER-PATCH(tag-positions)
                     Status::Done(CharRef::EMPTY)
                 },
                 State::Octothorpe => {
-                    input.push_front(StrTendril::from_slice("#"));
+                    tokenizer.unconsume(input, StrTendril::from_slice("#")); // VIPER-PATCH(tag-positions)
                     tokenizer.emit_error(Borrowed("EOF after '#' in character reference"));
                     Status::Done(CharRef::EMPTY)
                 },

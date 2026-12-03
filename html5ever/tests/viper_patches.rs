@@ -1,15 +1,20 @@
 // VIPER-PATCH(svg-script-pause): the fork tests of Viper's patches, as
 // PATCHES.md lists them.
-// VIPER-PATCH(select-fragment-input): its tests are the last two below.
+// VIPER-PATCH(select-fragment-input): its tests are the two after the
+// svg-script-pause ones.
+// VIPER-PATCH(tag-positions): its tests are the last five, with the sink's
+// optional positions handle.
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode};
 use html5ever::tendril::StrTendril;
-use html5ever::tokenizer::{BufferQueue, Tokenizer};
+use html5ever::tokenizer::positions::Positions;
+use html5ever::tokenizer::{BufferQueue, Tokenizer, TokenizerOpts};
 use html5ever::tree_builder::{TreeBuilder, TreeSink};
 use html5ever::{ns, Attribute, ExpandedName, LocalName, QualName, TokenizerResult};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// A sink that keeps element names and logs element creation, pops and
 /// parse errors, so a test can see what the tree builder did before each
@@ -19,6 +24,10 @@ struct Sink {
     next_id: Cell<usize>,
     names: RefCell<HashMap<usize, &'static QualName>>,
     log: RefCell<Vec<String>>,
+    // VIPER-PATCH(tag-positions): the tokenizer's handle, and the last start tag
+    // whose attribute lines an element took.
+    positions: Option<Arc<Positions>>,
+    taken: Cell<u64>,
 }
 
 impl Sink {
@@ -64,7 +73,29 @@ impl TreeSink for Sink {
             .expanded()
     }
 
-    fn create_element(&self, name: QualName, _: Vec<Attribute>, _: ElementFlags) -> usize {
+    fn create_element(&self, name: QualName, attrs: Vec<Attribute>, _: ElementFlags) -> usize {
+        // VIPER-PATCH(tag-positions): where the element is made, and its attributes'
+        // lines when it is the current start tag's element.
+        if let Some(positions) = &self.positions {
+            let (line, column) = positions.current();
+            let lines = positions.with_start_tag(|tag| {
+                let names = tag.attributes.iter().map(|(name, _)| name);
+                let own = tag.sequence != self.taken.get()
+                    && tag.name == name.local
+                    && names.eq(attrs.iter().map(|attr| &attr.name.local));
+                own.then(|| (tag.sequence, tag.attributes.clone()))
+            });
+            let lines = match lines {
+                Some((sequence, lines)) => {
+                    self.taken.set(sequence);
+                    let lines: Vec<_> = lines.iter().map(|(n, l)| format!("{n}@{l}")).collect();
+                    format!("[{}]", lines.join(" "))
+                },
+                None => "-".to_owned(),
+            };
+            let entry = format!("{} {line}:{column} {lines}", name.local);
+            self.log.borrow_mut().push(entry);
+        }
         let id = self.new_id();
         self.names
             .borrow_mut()
@@ -252,4 +283,112 @@ fn an_input_in_other_fragments_is_inserted() {
     assert_eq!(created, ["create xhtml input", "create xhtml option"]);
     let (created, _) = parse_fragment("div", "<select><input>");
     assert_eq!(created, ["create xhtml select", "create xhtml input"]);
+}
+
+// VIPER-PATCH(tag-positions): the tests of the positions handle.
+
+/// Parses `html` in one chunk with a positions handle and returns each
+/// element's position entry: its name, the line (from 1) and column
+/// (from 0, UTF-16) where it was made, and its attributes' lines.
+fn positions(html: &str) -> Vec<String> {
+    let handle = Arc::new(Positions::new());
+    let sink = Sink {
+        positions: Some(Arc::clone(&handle)),
+        ..Sink::default()
+    };
+    let builder = TreeBuilder::new(sink, Default::default());
+    let opts = TokenizerOpts {
+        positions: Some(handle),
+        ..TokenizerOpts::default()
+    };
+    let tokenizer = Tokenizer::new(builder, opts);
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from_slice(html));
+    while let TokenizerResult::Script(_) = tokenizer.feed(&input) {}
+    tokenizer.end();
+    let log = tokenizer.sink.sink.log.borrow().clone();
+    log.into_iter()
+        .filter(|entry| !entry.starts_with("create") && !entry.starts_with("pop"))
+        .filter(|entry| !entry.starts_with("error"))
+        .collect()
+}
+
+/// A start tag's element is made just after its `>`: an inline script's
+/// text starts there. A CR LF and a lone CR each end one line.
+#[test]
+fn an_element_is_made_just_after_its_start_tag() {
+    let log =
+        positions("<!DOCTYPE html>\n<p>text</p><script>a()</script>\r\n<script>\rb()</script>");
+    assert_eq!(
+        log,
+        [
+            "html 2:3 -",
+            "head 2:3 -",
+            "body 2:3 -",
+            "p 2:3 []",
+            "script 2:19 []",
+            "script 3:8 []",
+        ]
+    );
+}
+
+/// Columns count UTF-16 code units of the source, character references as
+/// written (one that matches nothing, one that matches a prefix and a
+/// numeric one), and a character outside the Basic Multilingual Plane as
+/// two.
+#[test]
+fn columns_count_the_source_in_utf16_code_units() {
+    let log = positions("<p>&zzz;&notit;&#x1F600;\u{1F600} <script>a()</script>");
+    assert_eq!(log.last().map(String::as_str), Some("script 1:35 []"));
+}
+
+/// A start tag over several lines: the element is made after its `>`, and
+/// each attribute keeps the line its name starts on; a duplicate is
+/// dropped with its line.
+#[test]
+fn each_attribute_keeps_its_line() {
+    let log = positions("<div id=a\n onclick=x\n  title=y id=b>");
+    assert_eq!(
+        log.last().map(String::as_str),
+        Some("div 3:15 [id@1 onclick@2 title@3]")
+    );
+}
+
+/// An element the tree builder makes for another token takes the position
+/// after that token and no attribute lines: a formatting element
+/// reconstructed for text, one the adoption agency clones at an end tag,
+/// and the implied body (as Chrome 158 places their handlers, viper
+/// #3987 comment 7394147140).
+#[test]
+fn a_reconstructed_or_adopted_clone_takes_the_current_position() {
+    let log = positions("<p><b onclick=x>1\n<p>2");
+    assert_eq!(
+        &log[3..],
+        ["p 1:3 []", "b 1:16 [onclick@1]", "p 2:3 []", "b 2:4 -"]
+    );
+    let log = positions("<div><i title=t>1<p>2</i>3</p></div>");
+    assert_eq!(
+        &log[3..],
+        ["div 1:5 []", "i 1:16 [title@1]", "p 1:20 []", "i 1:25 -"]
+    );
+    let log = positions("x<p>y");
+    assert_eq!(&log[..3], ["html 1:1 -", "head 1:1 -", "body 1:1 -"]);
+}
+
+/// Without a handle nothing is recorded, and the tree is the same.
+#[test]
+fn without_a_handle_the_sink_sees_nothing() {
+    let builder = TreeBuilder::new(Sink::default(), Default::default());
+    let tokenizer = Tokenizer::new(builder, Default::default());
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from_slice("<p id=a>x<script>y</script>"));
+    while let TokenizerResult::Script(_) = tokenizer.feed(&input) {}
+    tokenizer.end();
+    let log = tokenizer.sink.sink.log.borrow().clone();
+    assert!(
+        log.iter().all(|entry| entry.starts_with("create")
+            || entry.starts_with("pop")
+            || entry.starts_with("error")),
+        "{log:?}"
+    );
 }
