@@ -291,6 +291,12 @@ fn an_input_in_other_fragments_is_inserted() {
 /// element's position entry: its name, the line (from 1) and column
 /// (from 0, UTF-16) where it was made, and its attributes' lines.
 fn positions(html: &str) -> Vec<String> {
+    positions_in(&[html])
+}
+
+/// `positions`, the input given as several buffers, as a parser driver
+/// pushes network chunks (VIPER-PATCH(bulk-scan): runs end at a buffer's end).
+fn positions_in(chunks: &[&str]) -> Vec<String> {
     let handle = Arc::new(Positions::new());
     let sink = Sink {
         positions: Some(Arc::clone(&handle)),
@@ -303,7 +309,9 @@ fn positions(html: &str) -> Vec<String> {
     };
     let tokenizer = Tokenizer::new(builder, opts);
     let input = BufferQueue::default();
-    input.push_back(StrTendril::from_slice(html));
+    for chunk in chunks {
+        input.push_back(StrTendril::from_slice(chunk));
+    }
     while let TokenizerResult::Script(_) = tokenizer.feed(&input) {}
     tokenizer.end();
     let log = tokenizer.sink.sink.log.borrow().clone();
@@ -439,4 +447,29 @@ fn without_a_handle_the_sink_sees_nothing() {
             || entry.starts_with("error")),
         "{log:?}"
     );
+}
+
+// VIPER-PATCH(bulk-scan): tag and attribute names read as runs.
+/// The tag and attribute name states append each character that ends
+/// nothing to the name, an ASCII upper case letter lowercased. Read as
+/// runs, the names are the same: only ASCII letters are lowercased, a name
+/// split between buffers is one name, a name longer than the search's
+/// 32-byte head is whole, and the column counts each UTF-16 unit.
+#[test]
+fn names_read_as_runs_are_the_names_read_per_character() {
+    let chunks = [
+        "<DiV DaTa-\u{C9}",
+        "Long=1 \u{1E8C}Y=2 aria-LABELLED-by-A-Name-Past-32-Bytes",
+        "=3><SCR",
+        "ipt>a()</script>",
+    ];
+    let log = positions_in(&chunks);
+    assert_eq!(
+        log[log.len() - 2..],
+        [
+            "div 1:63 [data-\u{C9}long@1 \u{1E8C}y@1 aria-labelled-by-a-name-past-32-bytes@1]",
+            "script 1:71 []",
+        ]
+    );
+    assert_eq!(log, positions(&chunks.concat()));
 }

@@ -25,7 +25,7 @@ use self::char_ref::{CharRef, CharRefTokenizer};
 use crate::util::str::lower_ascii_letter;
 
 use log::{debug, trace};
-use markup5ever::{ns, small_char_set, TokenizerResult};
+use markup5ever::{ns, TokenizerResult}; // VIPER-PATCH(bulk-scan): `small_char_set!` is `scan`'s
 use std::borrow::Cow::{self, Borrowed};
 use std::cell::{Cell, RefCell, RefMut};
 use std::cmp::Reverse;
@@ -36,12 +36,15 @@ use std::sync::Arc; // VIPER-PATCH(tag-positions)
 pub use crate::buffer_queue::{BufferQueue, FromSet, NotFromSet, SetResult};
 use crate::macros::{time, unwrap_or_return};
 use crate::tendril::StrTendril;
-use crate::{Attribute, LocalName, QualName, SmallCharSet};
+use crate::{Attribute, LocalName, QualName}; // VIPER-PATCH(bulk-scan): no SmallCharSet
 
 mod char_ref;
 mod interface;
 // VIPER-PATCH(tag-positions): the position handle a tree sink shares.
 pub mod positions;
+// VIPER-PATCH(bulk-scan): the safe search for a run's first stop byte.
+mod scan;
+use scan::{first_stop, small_char_set, StopSet};
 pub mod states;
 
 /// The result of invoking the tokenizer once.
@@ -349,7 +352,10 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
         }
     }
 
-    fn pop_except_from(&self, input: &BufferQueue, set: SmallCharSet) -> Option<SetResult> {
+    // VIPER-PATCH(bulk-scan): the run before the first of `stops` in the front buffer
+    // as one `NotFromSet`, found by the fork's own safe search (module `scan`) in place
+    // of markup5ever's byte loop, or the stop character itself, preprocessed.
+    fn pop_except_from(&self, input: &BufferQueue, stops: StopSet) -> Option<SetResult> {
         // Bail to the slow path for various corner cases.
         // This means that `FromSet` can contain characters not in the set!
         // It shouldn't matter because the fallback `FromSet` case should
@@ -357,22 +363,33 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
         if self.opts.exact_errors || self.reconsume.get() || self.ignore_lf.get() {
             return self.get_char(input).map(FromSet);
         }
-
-        let d = input.pop_except_from(set);
-        trace!("got characters {d:?}");
-        match d {
-            Some(FromSet(c)) => self.get_preprocessed_char(c, input).map(FromSet),
-            // VIPER-PATCH(tag-positions): a run of characters moves the column too.
-            Some(NotFromSet(ref run)) => {
-                self.advance_column_over(run);
-                d
-            },
-
-            // NB: We don't set self.current_char for a run of characters not
-            // in the set.  It shouldn't matter for the codepaths that use
-            // this.
-            _ => d,
+        let mut front = input.peek_front_chunk_mut()?;
+        let n = first_stop(front.as_bytes(), stops);
+        if n == 0 {
+            let c = front
+                .pop_front_char()
+                .expect("input buffers are never empty");
+            let empty = front.is_empty();
+            drop(front);
+            if empty {
+                input.pop_front();
+            }
+            return self.get_preprocessed_char(c, input).map(FromSet);
         }
+        let run = front.subtendril(0, n as u32);
+        front.pop_front(n as u32);
+        let empty = front.is_empty();
+        drop(front);
+        if empty {
+            input.pop_front();
+        }
+        trace!("got characters {run:?}");
+        // VIPER-PATCH(tag-positions): a run of characters moves the column too. Every
+        // set given here holds `\n`, so a run never holds one and stays on the line.
+        debug_assert!(!run.contains('\n'));
+        self.current_column
+            .set(self.current_column.get() + positions::utf16_len(&run));
+        Some(NotFromSet(run))
     }
 
     // Check if the next characters are an ASCII case-insensitive match.  See
@@ -825,6 +842,16 @@ macro_rules! go (
     ( $me:ident : ) => (());
 );
 
+// VIPER-PATCH(bulk-scan): appends `run` to `name`, its ASCII upper case letters
+// lowercased (the tag and attribute name states' rule, per character).
+fn push_lowercase(name: &mut StrTendril, run: &str) {
+    if run.bytes().any(|b| b.is_ascii_uppercase()) {
+        name.push_slice(&run.to_ascii_lowercase());
+    } else {
+        name.push_slice(run);
+    }
+}
+
 // This is a macro because it can cause early return
 // from the function where it is used.
 macro_rules! get_char ( ($me:expr, $input:expr) => (
@@ -1119,8 +1146,20 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
 
             // https://html.spec.whatwg.org/#tag-name-state
             states::TagName => loop {
+                // VIPER-PATCH(bulk-scan): the characters that only append to the name
+                // come as one run, lowercased at once (ASCII only, as the rule says);
+                // any other character goes through the rules below.
+                let set = small_char_set!('\t' '\n' '\x0C' ' ' '/' '>' '\0' '\r');
+                let character = match self.pop_except_from(input, set) {
+                    None => return ProcessResult::Suspend,
+                    Some(NotFromSet(run)) => {
+                        push_lowercase(&mut self.current_tag_name.borrow_mut(), &run);
+                        continue;
+                    },
+                    Some(FromSet(character)) => character,
+                };
                 // Consume the next input character:
-                match get_char!(self, input) {
+                match character {
                     // ↪ U+0009 CHARACTER TABULATION (tab)
                     // ↪ U+000A LINE FEED (LF)
                     // ↪ U+000C FORM FEED (FF)
@@ -1651,8 +1690,19 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
 
             // https://html.spec.whatwg.org/#attribute-name-state
             states::AttributeName => loop {
+                // VIPER-PATCH(bulk-scan): as in the tag name state, with `=` and the
+                // characters that are parse errors here kept out of the run.
+                let set = small_char_set!('\t' '\n' '\x0C' ' ' '/' '>' '=' '\0' '"' '\'' '<' '\r');
+                let character = match self.pop_except_from(input, set) {
+                    None => return ProcessResult::Suspend,
+                    Some(NotFromSet(run)) => {
+                        push_lowercase(&mut self.current_attr_name.borrow_mut(), &run);
+                        continue;
+                    },
+                    Some(FromSet(character)) => character,
+                };
                 // Consume the next input character:
-                match get_char!(self, input) {
+                match character {
                     // ↪ U+0009 CHARACTER TABULATION (tab)
                     // ↪ U+000A LINE FEED (LF)
                     // ↪ U+000C FORM FEED (FF)

@@ -90,6 +90,10 @@ impl Positions {
 /// The length of `text` in UTF-16 code units: one per scalar value, two
 /// for one outside the Basic Multilingual Plane (a 4-byte UTF-8 sequence).
 pub(super) fn utf16_len(text: &str) -> u64 {
+    // VIPER-PATCH(bulk-scan): ASCII, the common case, is one unit per byte.
+    if text.is_ascii() {
+        return text.len() as u64;
+    }
     text.bytes()
         .map(|byte| u64::from((byte & 0xC0) != 0x80) + u64::from(byte >= 0xF0))
         .sum()
