@@ -39,8 +39,11 @@ use markup5ever::{expanded_name, local_name, namespace_prefix, ns};
 mod tag_sets;
 
 mod data;
+// VIPER-PATCH(open-names): the open elements with their names.
+mod open;
 mod rules;
 mod types;
+use self::open::{Name, OpenElems}; // VIPER-PATCH(open-names)
 
 /// Tree builder options, with an impl for Default.
 #[derive(Copy, Clone)]
@@ -108,7 +111,8 @@ pub struct TreeBuilder<Handle, Sink> {
     doc_handle: Handle,
 
     /// Stack of open elements, most recently added at end.
-    open_elems: RefCell<Vec<Handle>>,
+    // VIPER-PATCH(open-names): each with its name once read (module `open`).
+    open_elems: RefCell<OpenElems<Handle>>,
 
     /// List of active formatting elements.
     active_formatting: RefCell<Vec<FormatEntry<Handle>>>,
@@ -421,9 +425,18 @@ where
         use self::tag_sets::*;
 
         declare_tag_set!(foster_target = "table" "tbody" "tfoot" "thead" "tr");
+        // VIPER-PATCH(open-names): the current node, the usual target, by its kept name.
+        let current = override_target.is_none();
         let target = override_target.unwrap_or_else(|| self.current_node().clone());
+        let template = if current {
+            let open = self.open_elems.borrow();
+            let at = open.len().checked_sub(1).expect("no current element");
+            self.open_name(&open, at) == (ns!(html), local_name!("template"))
+        } else {
+            self.html_elem_named(&target, local_name!("template"))
+        };
         if !(self.foster_parenting.get() && self.elem_in(&target, foster_target)) {
-            if self.html_elem_named(&target, local_name!("template")) {
+            if template {
                 // No foster parenting (inside template).
                 let contents = self.sink.get_template_contents(&target);
                 return InsertionPoint::LastChild(contents);
@@ -839,7 +852,10 @@ where
                     tag.attrs.clone(),
                     tag.had_duplicate_attributes,
                 );
-                self.open_elems.borrow_mut()[node_index] = new_element.clone();
+                // VIPER-PATCH(open-names): the replacement's name is read anew.
+                self.open_elems
+                    .borrow_mut()
+                    .set(node_index, new_element.clone());
                 self.active_formatting.borrow_mut()[node_formatting_index] =
                     FormatEntry::Element(new_element.clone(), tag);
                 node = new_element;
@@ -1081,16 +1097,32 @@ where
         }
     }
 
+    // VIPER-PATCH(open-names): the name of the open element at `at`, read from
+    // the sink once and kept with it.
+    fn open_name(&self, open: &OpenElems<Handle>, at: usize) -> Name {
+        open.name_at(at, |elem| {
+            let name = self.sink.elem_name(elem);
+            let name = name.expanded();
+            (name.ns.clone(), name.local.clone())
+        })
+    }
+
     fn in_scope<TagSet, Pred>(&self, scope: TagSet, pred: Pred) -> bool
     where
         TagSet: Fn(ExpandedName) -> bool,
         Pred: Fn(Handle) -> bool,
     {
-        for node in self.open_elems.borrow().iter().rev() {
+        // VIPER-PATCH(open-names): the scope test reads the kept names.
+        let open = self.open_elems.borrow();
+        for (at, node) in open.iter().enumerate().rev() {
             if pred(node.clone()) {
                 return true;
             }
-            if scope(self.sink.elem_name(node).expanded()) {
+            let (ns, local) = self.open_name(&open, at);
+            if scope(ExpandedName {
+                ns: &ns,
+                local: &local,
+            }) {
                 return false;
             }
         }
@@ -1113,10 +1145,9 @@ where
     }
 
     fn in_html_elem_named(&self, name: LocalName) -> bool {
-        self.open_elems
-            .borrow()
-            .iter()
-            .any(|elem| self.html_elem_named(elem, name.clone()))
+        // VIPER-PATCH(open-names): the kept names.
+        let open = self.open_elems.borrow();
+        (0..open.len()).any(|at| self.open_name(&open, at) == (ns!(html), name.clone()))
     }
 
     // VIPER-PATCH(svg-script-pause): whether the current node is an SVG
@@ -1126,14 +1157,31 @@ where
     }
 
     fn current_node_named(&self, name: LocalName) -> bool {
-        self.html_elem_named(&self.current_node(), name)
+        // VIPER-PATCH(open-names): the current node's kept name.
+        let open = self.open_elems.borrow();
+        let at = open.len().checked_sub(1).expect("no current element");
+        self.open_name(&open, at) == (ns!(html), name)
     }
 
     fn in_scope_named<TagSet>(&self, scope: TagSet, name: LocalName) -> bool
     where
         TagSet: Fn(ExpandedName) -> bool,
     {
-        self.in_scope(scope, |elem| self.html_elem_named(&elem, name.clone()))
+        // VIPER-PATCH(open-names): the target and the scope by the kept names.
+        let open = self.open_elems.borrow();
+        for at in (0..open.len()).rev() {
+            let (ns, local) = self.open_name(&open, at);
+            if ns == ns!(html) && local == name {
+                return true;
+            }
+            if scope(ExpandedName {
+                ns: &ns,
+                local: &local,
+            }) {
+                return false;
+            }
+        }
+        false
     }
 
     /// <https://html.spec.whatwg.org/#generate-implied-end-tags>
@@ -1143,12 +1191,16 @@ where
     {
         loop {
             {
+                // VIPER-PATCH(open-names): the current node's kept name.
                 let open_elems = self.open_elems.borrow();
-                let Some(elem) = open_elems.last() else {
+                let Some(at) = open_elems.len().checked_sub(1) else {
                     return;
                 };
-                let elem_name = self.sink.elem_name(elem);
-                if !set(elem_name.expanded()) {
+                let (ns, local) = self.open_name(&open_elems, at);
+                if !set(ExpandedName {
+                    ns: &ns,
+                    local: &local,
+                }) {
                     return;
                 }
             }

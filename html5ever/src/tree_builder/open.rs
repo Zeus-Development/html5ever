@@ -1,0 +1,169 @@
+// Copyright 2014-2017 The html5ever Project Developers. See the
+// COPYRIGHT file at the top-level directory of this distribution.
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+
+//! VIPER-PATCH(open-names): the stack of open elements, each with its name
+//! once read from the sink. The scope checks walk the stack at most start
+//! and end tags; asking the sink for each element's name there was a sizeable
+//! share of a page's parse. An element's name never changes, and every change
+//! of the stack goes through these methods, so a kept name stays its
+//! element's. Reads go to the handles as a slice, as before.
+
+use std::cell::RefCell;
+use std::ops::{Deref, RangeFull};
+
+use crate::{LocalName, Namespace};
+
+/// An element's namespace and local name.
+pub(super) type Name = (Namespace, LocalName);
+
+/// The stack of open elements, most recently added at the end.
+pub(super) struct OpenElems<Handle> {
+    elems: Vec<Handle>,
+    /// Each element's name, once read; `None` until then.
+    names: RefCell<Vec<Option<Name>>>,
+}
+
+impl<Handle> Default for OpenElems<Handle> {
+    fn default() -> Self {
+        Self {
+            elems: Vec::new(),
+            names: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl<Handle> Deref for OpenElems<Handle> {
+    type Target = [Handle];
+
+    fn deref(&self) -> &[Handle] {
+        &self.elems
+    }
+}
+
+impl<'a, Handle> IntoIterator for &'a OpenElems<Handle> {
+    type Item = &'a Handle;
+    type IntoIter = std::slice::Iter<'a, Handle>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.elems.iter()
+    }
+}
+
+impl<Handle> OpenElems<Handle> {
+    pub(super) fn push(&mut self, elem: Handle) {
+        self.elems.push(elem);
+        self.names.get_mut().push(None);
+    }
+
+    pub(super) fn pop(&mut self) -> Option<Handle> {
+        self.names.get_mut().pop();
+        self.elems.pop()
+    }
+
+    pub(super) fn truncate(&mut self, len: usize) {
+        self.names.get_mut().truncate(len);
+        self.elems.truncate(len);
+    }
+
+    pub(super) fn insert(&mut self, at: usize, elem: Handle) {
+        self.names.get_mut().insert(at, None);
+        self.elems.insert(at, elem);
+    }
+
+    pub(super) fn remove(&mut self, at: usize) -> Handle {
+        self.names.get_mut().remove(at);
+        self.elems.remove(at)
+    }
+
+    pub(super) fn drain(&mut self, all: RangeFull) -> std::vec::Drain<'_, Handle> {
+        self.names.get_mut().clear();
+        self.elems.drain(all)
+    }
+
+    /// Puts `elem` in place of the element at `at` (the adoption agency's
+    /// replacement), its name not yet read.
+    pub(super) fn set(&mut self, at: usize, elem: Handle) {
+        self.elems[at] = elem;
+        self.names.get_mut()[at] = None;
+    }
+
+    /// The name of the element at `at`, read through `name_of` the first time.
+    pub(super) fn name_at(&self, at: usize, name_of: impl FnOnce(&Handle) -> Name) -> Name {
+        if let Some(name) = self.names.borrow().get(at).cloned().flatten() {
+            return name;
+        }
+        let name = name_of(&self.elems[at]);
+        if let Some(slot) = self.names.borrow_mut().get_mut(at) {
+            *slot = Some(name.clone());
+        }
+        name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::{Name, OpenElems};
+    use crate::{LocalName, Namespace};
+
+    /// Element `n`'s name, as a sink would give it, counting the reads.
+    fn name_of(reads: &Cell<usize>) -> impl Fn(&u32) -> Name + '_ {
+        move |elem| {
+            reads.set(reads.get() + 1);
+            (Namespace::from("html"), LocalName::from(format!("e{elem}")))
+        }
+    }
+
+    /// Every kept name against the one its element has.
+    fn assert_aligned(open: &OpenElems<u32>) {
+        let reads = Cell::new(0);
+        for at in 0..open.len() {
+            let want = name_of(&reads)(&open[at]);
+            assert_eq!(open.name_at(at, name_of(&reads)), want, "element {at}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_read_from_the_sink_once() {
+        let mut open = OpenElems::default();
+        open.push(1);
+        open.push(2);
+        let reads = Cell::new(0);
+        for _ in 0..3 {
+            assert_eq!(open.name_at(1, name_of(&reads)).1, LocalName::from("e2"));
+        }
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn the_kept_names_follow_every_change_of_the_stack() {
+        let mut open = OpenElems::default();
+        let reads = Cell::new(0);
+        for elem in 1..=6 {
+            open.push(elem);
+            open.name_at(open.len() - 1, name_of(&reads));
+        }
+        open.insert(2, 10);
+        assert_aligned(&open);
+        assert_eq!(open.remove(4), 4);
+        assert_aligned(&open);
+        open.set(1, 20);
+        assert_aligned(&open);
+        assert_eq!(open.pop(), Some(6));
+        open.truncate(3);
+        assert_eq!(&open[..], &[1, 20, 10]);
+        assert_aligned(&open);
+        assert_eq!(open.drain(..).collect::<Vec<_>>(), vec![1, 20, 10]);
+        open.push(7);
+        assert_aligned(&open);
+        let walked: Vec<u32> = (&open).into_iter().copied().collect();
+        assert_eq!(walked, vec![7]);
+    }
+}
