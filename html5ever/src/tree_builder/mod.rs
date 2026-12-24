@@ -69,6 +69,15 @@ pub struct TreeBuilderOpts {
 
     /// Initial TreeBuilder quirks mode. Default: NoQuirks
     pub quirks_mode: QuirksMode,
+
+    /// VIPER-PATCH(open-elements-limit): the most elements the stack of open
+    /// elements may hold, the root `html` element included. Several of the
+    /// standard's steps walk the whole stack at each tag, so a deeply nested
+    /// input takes time that grows with the square of its depth. Once a push
+    /// passes the limit, [`TreeBuilder::open_elements_limit_passed`] says so
+    /// and the tree builder ignores every later token: the tree is not the
+    /// standard's, and the caller discards it. Default: None, no limit
+    pub max_open_elements: Option<usize>,
 }
 
 impl Default for TreeBuilderOpts {
@@ -79,6 +88,7 @@ impl Default for TreeBuilderOpts {
             iframe_srcdoc: false,
             drop_doctype: false,
             quirks_mode: NoQuirks,
+            max_open_elements: None, // VIPER-PATCH(open-elements-limit)
         }
     }
 }
@@ -164,7 +174,8 @@ where
             pending_table_text: Default::default(),
             quirks_mode: Cell::new(opts.quirks_mode),
             doc_handle,
-            open_elems: Default::default(),
+            // VIPER-PATCH(open-elements-limit)
+            open_elems: RefCell::new(OpenElems::with_limit(opts.max_open_elements)),
             active_formatting: Default::default(),
             head_elem: Default::default(),
             form_elem: Default::default(),
@@ -204,7 +215,8 @@ where
             pending_table_text: Default::default(),
             quirks_mode: Cell::new(opts.quirks_mode),
             doc_handle,
-            open_elems: Default::default(),
+            // VIPER-PATCH(open-elements-limit)
+            open_elems: RefCell::new(OpenElems::with_limit(opts.max_open_elements)),
             active_formatting: Default::default(),
             head_elem: Default::default(),
             form_elem: RefCell::new(form_elem),
@@ -412,6 +424,13 @@ where
         }
     }
 
+    /// VIPER-PATCH(open-elements-limit): whether the stack of open elements
+    /// passed [`TreeBuilderOpts::max_open_elements`]. It stays so: the tree
+    /// builder finished the token that passed it and ignores the later ones.
+    pub fn open_elements_limit_passed(&self) -> bool {
+        self.open_elems.borrow().limit_passed()
+    }
+
     /// Are we parsing a HTML fragment?
     pub fn is_fragment(&self) -> bool {
         self.context_elem.borrow().is_some()
@@ -488,6 +507,10 @@ where
     type Handle = Handle;
 
     fn process_token(&self, token: tokenizer::Token, line_number: u64) -> TokenSinkResult<Handle> {
+        // VIPER-PATCH(open-elements-limit): the caller discards this tree.
+        if self.open_elements_limit_passed() {
+            return tokenizer::TokenSinkResult::Continue;
+        }
         if line_number != self.current_line.get() {
             self.sink.set_current_line(line_number);
         }

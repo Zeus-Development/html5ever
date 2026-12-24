@@ -9,7 +9,7 @@ use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode};
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::positions::Positions;
 use html5ever::tokenizer::{BufferQueue, Tokenizer, TokenizerOpts};
-use html5ever::tree_builder::{TreeBuilder, TreeSink};
+use html5ever::tree_builder::{TreeBuilder, TreeBuilderOpts, TreeSink};
 use html5ever::{ns, Attribute, ExpandedName, LocalName, QualName, TokenizerResult};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -472,4 +472,113 @@ fn names_read_as_runs_are_the_names_read_per_character() {
         ]
     );
     assert_eq!(log, positions(&chunks.concat()));
+}
+
+// VIPER-PATCH(open-elements-limit): the limit of the stack of open elements.
+
+/// Parses `html`, as a fragment in a `div` when `fragment` is true, with
+/// `limit`: whether the limit was passed, and the elements made.
+fn limited(html: &str, fragment: bool, limit: Option<usize>) -> (bool, Vec<String>) {
+    let opts = TreeBuilderOpts {
+        max_open_elements: limit,
+        ..TreeBuilderOpts::default()
+    };
+    let sink = Sink::default();
+    let builder = if fragment {
+        let name = QualName::new(None, ns!(html), LocalName::from("div"));
+        let context = sink.create_element(name, Vec::new(), ElementFlags::default());
+        sink.log.borrow_mut().clear();
+        TreeBuilder::new_for_fragment(sink, context, None, opts)
+    } else {
+        TreeBuilder::new(sink, opts)
+    };
+    let tokenizer = Tokenizer::new(builder, Default::default());
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from_slice(html));
+    while let TokenizerResult::Script(_) = tokenizer.feed(&input) {}
+    let passed = tokenizer.sink.open_elements_limit_passed();
+    tokenizer.end();
+    assert_eq!(tokenizer.sink.open_elements_limit_passed(), passed);
+    let log = tokenizer.sink.sink.log.borrow().clone();
+    let made = log
+        .iter()
+        .filter_map(|entry| entry.strip_prefix("create xhtml "))
+        .map(str::to_owned)
+        .collect();
+    (passed, made)
+}
+
+/// The limit counts the whole stack: a document's `html` and `body`, a
+/// fragment's root `html`. The element that passes it is the last one made.
+#[test]
+fn the_open_elements_limit_counts_the_whole_stack() {
+    for (fragment, implied) in [(false, 2), (true, 1)] {
+        let within = "<div>".repeat(10 - implied) + "<br>text";
+        assert!(!limited(&within, fragment, Some(10)).0, "{fragment}");
+        let past = "<div>".repeat(11 - implied) + "<p><script>a()</script></p>";
+        let (passed, made) = limited(&past, fragment, Some(10));
+        assert!(passed, "{fragment}");
+        assert_eq!(made.last().map(String::as_str), Some("div"), "{made:?}");
+        assert!(!limited(&past, fragment, None).0, "no limit by default");
+    }
+}
+
+/// Closed elements leave the stack: siblings never pass the limit.
+#[test]
+fn siblings_do_not_pass_the_open_elements_limit() {
+    let (passed, made) = limited(&"<div><p>x</div>".repeat(100), false, Some(4));
+    assert!(!passed);
+    assert_eq!(made.iter().filter(|name| *name == "p").count(), 100);
+}
+
+/// A token that pushes several elements, here a text before which eight
+/// formatting elements are reconstructed, finishes when it passes the
+/// limit; every later token is ignored, and nothing panics at any limit.
+#[test]
+fn the_token_that_passes_the_open_elements_limit_finishes() {
+    let formatting: String = (0..8).map(|n| format!("<b id=n{n}>")).collect();
+    let rest = "<table><tr><td>x</p></b></table><svg><script/></svg></body></html>y";
+    let html = format!("<p>{formatting}</p><div><div><div>z{rest}");
+    for (fragment, implied) in [(false, 2), (true, 1)] {
+        // The text finds the implied elements and the three `div`s open.
+        for limit in [implied + 9, implied + 10] {
+            let (passed, made) = limited(&html, fragment, Some(limit));
+            assert!(passed, "{limit} {fragment}");
+            assert_eq!(made.last().map(String::as_str), Some("b"), "{made:?}");
+            assert_eq!(made.iter().filter(|name| *name == "b").count(), 16);
+        }
+        for limit in 0..30 {
+            let (passed, _) = limited(&html, fragment, Some(limit));
+            assert_eq!(passed, limit < implied + 16, "{limit} {fragment}");
+        }
+    }
+}
+
+/// Every way an element is pushed counts: the current node of each input is
+/// the deepest element, so it passes a limit of one less. A `script` in the
+/// head has a push of its own, and the head is pushed again for an element
+/// after it.
+#[test]
+fn every_push_counts_toward_the_open_elements_limit() {
+    let cases = [
+        ("<div>", 3),
+        ("<head><script>a()</script>", 3),
+        ("<head><title>t</title>", 3),
+        ("<head></head><title>t</title>", 3),
+        ("<head><template>", 3),
+        ("<svg><g>", 4),
+        ("<svg><script>a()</script></svg>", 4),
+        ("<table><td>", 6),
+        ("<body></p>", 3),
+        ("<frameset><frameset>", 3),
+        ("x", 2),
+    ];
+    for (html, depth) in cases {
+        assert!(!limited(html, false, Some(depth)).0, "{html} at {depth}");
+        assert!(
+            limited(html, false, Some(depth - 1)).0,
+            "{html} below {depth}"
+        );
+    }
+    assert!(limited("", true, Some(0)).0, "a fragment's root");
 }

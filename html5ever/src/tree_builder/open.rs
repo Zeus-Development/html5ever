@@ -27,6 +27,10 @@ pub(super) struct OpenElems<Handle> {
     elems: Vec<Handle>,
     /// Each element's name, once read; `None` until then.
     names: RefCell<Vec<Option<Name>>>,
+    /// VIPER-PATCH(open-elements-limit): the most elements the stack may hold.
+    limit: Option<usize>,
+    /// Whether a push passed `limit`; never unset.
+    limit_passed: bool,
 }
 
 impl<Handle> Default for OpenElems<Handle> {
@@ -34,6 +38,8 @@ impl<Handle> Default for OpenElems<Handle> {
         Self {
             elems: Vec::new(),
             names: RefCell::new(Vec::new()),
+            limit: None,
+            limit_passed: false,
         }
     }
 }
@@ -56,9 +62,29 @@ impl<'a, Handle> IntoIterator for &'a OpenElems<Handle> {
 }
 
 impl<Handle> OpenElems<Handle> {
+    /// VIPER-PATCH(open-elements-limit): an empty stack of at most `limit`
+    /// elements, or of any number.
+    pub(super) fn with_limit(limit: Option<usize>) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+
+    /// VIPER-PATCH(open-elements-limit): whether a push passed the limit.
+    pub(super) fn limit_passed(&self) -> bool {
+        self.limit_passed
+    }
+
+    /// Pushes `elem`, also past the limit, which it then records: the token
+    /// being processed finishes on the stack the standard's steps expect.
     pub(super) fn push(&mut self, elem: Handle) {
         self.elems.push(elem);
         self.names.get_mut().push(None);
+        // VIPER-PATCH(open-elements-limit): only a push makes the stack
+        // longer than it was before the token (`insert` puts back what the
+        // adoption agency removed).
+        self.limit_passed |= self.limit.is_some_and(|limit| self.elems.len() > limit);
     }
 
     pub(super) fn pop(&mut self) -> Option<Handle> {
@@ -140,6 +166,25 @@ mod tests {
             assert_eq!(open.name_at(1, name_of(&reads)).1, LocalName::from("e2"));
         }
         assert_eq!(reads.get(), 1);
+    }
+
+    // VIPER-PATCH(open-elements-limit)
+    #[test]
+    fn only_a_push_past_the_limit_passes_it_and_it_stays_passed() {
+        let mut open = OpenElems::with_limit(Some(2));
+        open.push(1);
+        open.push(2);
+        assert_eq!(open.pop(), Some(2));
+        open.push(3);
+        assert!(!open.limit_passed(), "two elements are within the limit");
+        open.push(4);
+        assert!(open.limit_passed());
+        assert_eq!(&open[..], &[1, 3, 4], "the push is made");
+        open.truncate(1);
+        assert!(open.limit_passed());
+        let mut unlimited = OpenElems::default();
+        (0..10_000).for_each(|elem| unlimited.push(elem));
+        assert!(!unlimited.limit_passed());
     }
 
     #[test]
