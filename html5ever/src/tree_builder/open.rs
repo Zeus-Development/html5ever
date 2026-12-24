@@ -18,6 +18,7 @@ use std::cell::RefCell;
 use std::ops::{Deref, RangeFull};
 
 use crate::{LocalName, Namespace};
+use markup5ever::{local_name, ns};
 
 /// An element's namespace and local name.
 pub(super) type Name = (Namespace, LocalName);
@@ -31,6 +32,9 @@ pub(super) struct OpenElems<Handle> {
     limit: Option<usize>,
     /// Whether a push passed `limit`; never unset.
     limit_passed: bool,
+    /// VIPER-PATCH(open-elements-limit): how many HTML `p` elements the stack
+    /// holds. Each was pushed with its name ([`OpenElems::push_p`]).
+    open_p: usize,
 }
 
 impl<Handle> Default for OpenElems<Handle> {
@@ -40,8 +44,15 @@ impl<Handle> Default for OpenElems<Handle> {
             names: RefCell::new(Vec::new()),
             limit: None,
             limit_passed: false,
+            open_p: 0,
         }
     }
+}
+
+/// How many of `names` are an HTML `p`'s.
+fn count_p(names: &[Option<Name>]) -> usize {
+    let p = Some((ns!(html), local_name!("p")));
+    names.iter().filter(|name| **name == p).count()
 }
 
 impl<Handle> Deref for OpenElems<Handle> {
@@ -87,13 +98,31 @@ impl<Handle> OpenElems<Handle> {
         self.limit_passed |= self.limit.is_some_and(|limit| self.elems.len() > limit);
     }
 
+    /// VIPER-PATCH(open-elements-limit): pushes `elem`, an HTML `p`, with its
+    /// name, so that every way it leaves the stack counts it out.
+    pub(super) fn push_p(&mut self, elem: Handle) {
+        self.push(elem);
+        if let Some(name) = self.names.get_mut().last_mut() {
+            *name = Some((ns!(html), local_name!("p")));
+            self.open_p += 1;
+        }
+    }
+
+    /// VIPER-PATCH(open-elements-limit): whether an HTML `p` is open.
+    pub(super) fn has_p(&self) -> bool {
+        self.open_p > 0
+    }
+
     pub(super) fn pop(&mut self) -> Option<Handle> {
-        self.names.get_mut().pop();
+        let name = self.names.get_mut().pop();
+        self.open_p -= name.map_or(0, |name| count_p(&[name]));
         self.elems.pop()
     }
 
     pub(super) fn truncate(&mut self, len: usize) {
-        self.names.get_mut().truncate(len);
+        let names = self.names.get_mut();
+        self.open_p -= names.get(len..).map_or(0, count_p);
+        names.truncate(len);
         self.elems.truncate(len);
     }
 
@@ -103,12 +132,14 @@ impl<Handle> OpenElems<Handle> {
     }
 
     pub(super) fn remove(&mut self, at: usize) -> Handle {
-        self.names.get_mut().remove(at);
+        let name = self.names.get_mut().remove(at);
+        self.open_p -= count_p(&[name]);
         self.elems.remove(at)
     }
 
     pub(super) fn drain(&mut self, all: RangeFull) -> std::vec::Drain<'_, Handle> {
         self.names.get_mut().clear();
+        self.open_p = 0;
         self.elems.drain(all)
     }
 
@@ -116,7 +147,8 @@ impl<Handle> OpenElems<Handle> {
     /// replacement), its name not yet read.
     pub(super) fn set(&mut self, at: usize, elem: Handle) {
         self.elems[at] = elem;
-        self.names.get_mut()[at] = None;
+        let name = self.names.get_mut()[at].take();
+        self.open_p -= count_p(&[name]);
     }
 
     /// The name of the element at `at`, read through `name_of` the first time.
@@ -185,6 +217,36 @@ mod tests {
         let mut unlimited = OpenElems::default();
         (0..10_000).for_each(|elem| unlimited.push(elem));
         assert!(!unlimited.limit_passed());
+    }
+
+    // VIPER-PATCH(open-elements-limit)
+    #[test]
+    fn an_open_p_is_counted_until_it_leaves_the_stack() {
+        let leave: [fn(&mut OpenElems<u32>); 5] = [
+            |open| {
+                open.remove(1);
+            },
+            |open| open.truncate(1),
+            |open| open.set(1, 9),
+            |open| {
+                open.drain(..);
+            },
+            |open| while open.pop() != Some(2) {},
+        ];
+        for leave in leave {
+            let mut open = OpenElems::default();
+            open.push(1);
+            assert!(!open.has_p());
+            open.push_p(2);
+            open.push(3);
+            assert!(open.has_p());
+            leave(&mut open);
+            assert!(!open.has_p());
+            open.push_p(4);
+            open.push_p(5);
+            assert_eq!(open.pop(), Some(5));
+            assert!(open.has_p(), "one of two is still open");
+        }
     }
 
     #[test]

@@ -1296,8 +1296,15 @@ where
         self.expect_to_close(local_name!("p"));
     }
 
+    /// VIPER-PATCH(open-elements-limit): whether the stack has a `p` element
+    /// in button scope, which most block start tags ask; with none open, at
+    /// once, whatever the stack's depth.
+    fn p_in_button_scope(&self) -> bool {
+        self.open_elems.borrow().has_p() && self.in_scope_named(button_scope, local_name!("p"))
+    }
+
     fn close_p_element_in_button_scope(&self) {
-        if self.in_scope_named(button_scope, local_name!("p")) {
+        if self.p_in_button_scope() {
             self.close_p_element();
         }
     }
@@ -1462,6 +1469,9 @@ where
             } => (element.clone(), Some(prev_element.clone())),
         };
 
+        // VIPER-PATCH(open-elements-limit): the stack counts its `p`s.
+        let is_p = ns == ns!(html) && name == local_name!("p");
+
         // Step 12.
         let qname = QualName::new(None, ns, name);
         let form_is_associatable = form_associatable(qname.expanded())
@@ -1485,6 +1495,7 @@ where
         self.insert_at(insertion_point, AppendNode(elem.clone()));
 
         match push {
+            PushFlag::Push if is_p => self.open_elems.borrow_mut().push_p(elem.clone()),
             PushFlag::Push => self.push(&elem),
             PushFlag::NoPush => (),
         }

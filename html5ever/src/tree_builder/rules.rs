@@ -691,7 +691,8 @@ where
                 },
 
                 Token::Tag(tag!(</p>)) => {
-                    if !self.in_scope_named(button_scope, local_name!("p")) {
+                    // VIPER-PATCH(open-elements-limit): by the count of open `p`s.
+                    if !self.p_in_button_scope() {
                         self.sink.parse_error(Borrowed("No <p> tag to close"));
                         self.insert_phantom(local_name!("p"));
                     }
